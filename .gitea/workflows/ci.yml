@@ -5,7 +5,9 @@ name: CI
 # a change reaches production.
 #
 # The jobs are split so a failure names itself: a red "image" job means the
-# build chain broke, a red "go" job means the backend did. They run in parallel.
+# build chain broke, a red "go" job means the backend did. Nothing orders them,
+# but this instance's act_runner has capacity 1, so in practice they run one
+# after another (go, then web, then image) and the run takes their sum.
 #
 # Unlike the other two workflows this one pins Go and Node explicitly. Neither
 # release.yml nor deploy.yml runs either toolchain on the runner — release only
@@ -49,6 +51,14 @@ permissions:
 jobs:
   go:
     runs-on: ubuntu-latest
+    # Job-level, so go vet (root) and go test (the ci user, below) share one
+    # module download and one build cache. With the paths set only on go test,
+    # vet filled root's default caches and go test then downloaded every module
+    # and compiled every dependency a second time into empty ones. go test's
+    # chown hands vet's root-owned cache entries over to ci before it runs.
+    env:
+      GOCACHE: /tmp/ci-gocache
+      GOMODCACHE: /tmp/ci-gomodcache
     steps:
       - uses: actions/checkout@v4
 
@@ -94,9 +104,6 @@ jobs:
       # $HOME/.embedded-postgres-go. The caches live outside the workspace so
       # chown only has to touch the checkout.
       - name: go test
-        env:
-          GOCACHE: /tmp/ci-gocache
-          GOMODCACHE: /tmp/ci-gomodcache
         run: |
           useradd -m ci
           mkdir -p "$GOCACHE" "$GOMODCACHE"
