@@ -466,7 +466,8 @@ func TestChildAdmissionMetadataBatchCannotBeOvertakenByUpdate(t *testing.T) {
 		var batches [][]byte
 		for {
 			select {
-			case batch := <-child.writes:
+			case queued := <-child.writes:
+				batch := queued.wire
 				batches = append(batches, batch)
 			default:
 				goto drained
@@ -997,7 +998,7 @@ func TestDistributedValidationSlowChildAndReset(t *testing.T) {
 	slowA, slowB := net.Pipe()
 	defer slowB.Close()
 	slow := c.newSession(slowA, sessionKey{username: "slow", connType: distributed.ConnectionType}, sessionInitiatorRemote, sessionRoleChild, generation, nil)
-	slow.writes = make(chan []byte, 1)
+	slow.writes = make(chan queuedWrite, 1)
 	c.sessions.Register(slow)
 	c.tree.mu.Lock()
 	c.tree.serverParent = true

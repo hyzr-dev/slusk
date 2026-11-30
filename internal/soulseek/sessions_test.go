@@ -191,6 +191,59 @@ func TestSessionSerializesBoundedWrites(t *testing.T) {
 	}
 }
 
+// TrySendShared holds at most one uncopied frame per session, queued or in
+// flight, and never charges it to the TrySend byte budget (#519).
+func TestTrySendSharedAdmitsOneUncopiedFrameAtATime(t *testing.T) {
+	c := New(Config{Address: "unused:0", Username: "me", Password: "p"}, testLogger())
+	startSessionLifecycle(t, c)
+	local, remote := net.Pipe()
+	defer remote.Close()
+	s := c.newSession(local, sessionKey{username: "browser", connType: peer.ConnectionType}, sessionInitiatorRemote, sessionRoleOrdinary, 0, nil)
+	c.registerSession(s)
+	defer s.Close(errors.New("test complete"))
+
+	frame := []byte("shared browse frame")
+	if !s.TrySendShared(frame) {
+		t.Fatal("first TrySendShared was refused")
+	}
+	if got := s.queuedWriteBytes.Load(); got != 0 {
+		t.Fatalf("queued bytes after TrySendShared = %d, want 0", got)
+	}
+	if s.TrySendShared(frame) {
+		t.Fatal("second TrySendShared was accepted while the first frame was not yet read")
+	}
+	if got := s.queuedWriteBytes.Load(); got != 0 {
+		t.Fatalf("queued bytes after refused TrySendShared = %d, want 0", got)
+	}
+
+	_ = remote.SetReadDeadline(time.Now().Add(2 * time.Second))
+	got := make([]byte, len(frame))
+	if _, err := io.ReadFull(remote, got); err != nil {
+		t.Fatalf("read first shared frame: %v", err)
+	}
+	if !bytes.Equal(got, frame) {
+		t.Fatalf("remote read %q, want %q", got, frame)
+	}
+	accepted := false
+	deadline := time.Now().Add(2 * time.Second)
+	for !accepted && time.Now().Before(deadline) {
+		if accepted = s.TrySendShared(frame); !accepted {
+			time.Sleep(time.Millisecond)
+		}
+	}
+	if !accepted {
+		t.Fatal("TrySendShared stayed refused after the first frame was fully written")
+	}
+	if got := s.queuedWriteBytes.Load(); got != 0 {
+		t.Fatalf("queued bytes after second TrySendShared = %d, want 0", got)
+	}
+
+	s.Close(errors.New("test complete"))
+	if s.TrySendShared(frame) {
+		t.Fatal("TrySendShared accepted a frame after close")
+	}
+}
+
 func TestOrdinaryPSessionRetiresWhenIdleAndReleasesLeaseOnce(t *testing.T) {
 	c := New(Config{Address: "unused:0", Username: "me", Password: "p"}, testLogger())
 	c.cfg.peerIdleTimeout = 30 * time.Millisecond

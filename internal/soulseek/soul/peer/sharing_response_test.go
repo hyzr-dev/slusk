@@ -2,8 +2,10 @@ package peer
 
 import (
 	"bytes"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"strings"
 	"testing"
 
@@ -115,8 +117,55 @@ func TestSharedFileListResponseSerializesHalfMillionFiles(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Serialize %d files: %v", directories*filesPerDirector, err)
 	}
-	if budget := int64(MaxOrdinaryFrameSize) + 4; int64(len(frame)) > budget {
-		t.Fatalf("frame = %d bytes, exceeds the %d-byte session write budget", len(frame), budget)
+	if budget := int64(MaxSharedFileListFrameSize) + 4; int64(len(frame)) > budget {
+		t.Fatalf("frame = %d bytes, exceeds the %d-byte browse frame budget", len(frame), budget)
+	}
+}
+
+// Random hex names are close to incompressible, so this share builds a browse
+// frame past the 16 MiB ordinary limit from far fewer files than a real
+// library would need. The fixed seed keeps the frame size the same on every
+// run (issue #519).
+func TestSharedFileListResponseSerializesFrameLargerThanOrdinaryLimit(t *testing.T) {
+	const (
+		directories       = 4_000
+		filesPerDirectory = 100
+		randomNameBytes   = 48
+	)
+	rng := rand.NewChaCha8([32]byte{5, 1, 9})
+	share := &SharedFileListResponse{Directories: make([]Directory, directories)}
+	for d := range share.Directories {
+		files := make([]File, filesPerDirectory)
+		for f := range files {
+			name := make([]byte, randomNameBytes)
+			_, _ = rng.Read(name)
+			files[f] = File{
+				Name:      hex.EncodeToString(name) + ".flac",
+				Size:      uint64(4_000_000 + f),
+				Extension: "flac",
+				Attributes: []Attribute{
+					{Code: Bitrate, Value: 1024},
+					{Code: Duration, Value: uint32(180 + f)},
+				},
+			}
+		}
+		share.Directories[d] = Directory{
+			Name:  fmt.Sprintf(`Music\Artist %04d\Album %04d (2026) [FLAC]`, d, d),
+			Files: files,
+		}
+	}
+
+	frame, err := share.Serialize(share)
+	// An error means the frame was too large for some limit, which still
+	// exercises the old one; only a successful small frame means it does not.
+	if err == nil && len(frame) <= MaxOrdinaryFrameSize+4 {
+		t.Fatalf("frame = %d bytes, fits the %d-byte ordinary limit: this test no longer exercises the old limit", len(frame), MaxOrdinaryFrameSize+4)
+	}
+	if err != nil {
+		t.Fatalf("Serialize %d files: %v", directories*filesPerDirectory, err)
+	}
+	if limit := MaxSharedFileListFrameSize + 4; len(frame) > limit {
+		t.Fatalf("frame = %d bytes, exceeds the %d-byte browse frame limit", len(frame), limit)
 	}
 }
 
