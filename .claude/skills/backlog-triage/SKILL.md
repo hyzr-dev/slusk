@@ -88,12 +88,11 @@ truncation — and re-run with a higher `--limit` before trusting the count. A c
 whole premise is "every open issue" that silently covers page one only is worse than useless:
 it looks complete.
 
-**Cache invalidation uses a content digest, not a timestamp — by design.** `gt` does expose
-`updated_at`, but this capability deliberately keys its cache on what the issue says rather
-than on when it was last touched, so a label shuffle or an edit that changes nothing does not
-throw a judgement away. For every open issue, fetch its full content and hash it. In `gt`'s
-JSON the `comments` field of `gt issue view` is only a count, so the comments come from a
-second call:
+**Cache invalidation uses a content digest, not a timestamp.** The digest exists because
+`tea`, the CLI this was written against, exposed no last-changed timestamp. `gt` does expose
+`updated_at`; whether to switch to it has not been decided, so keep the digest until it is.
+For every open issue, fetch its full content and hash it. In `gt`'s JSON the `comments` field
+of `gt issue view` is only a count, so the comments come from a second call:
 
 ```bash
 gt issue view <n> --json title,body,labels > /tmp/issue-<n>.json
@@ -567,7 +566,7 @@ and heredocs, which fish does not support at all.
 | Mistake | Fix |
 |---|---|
 | Trusted `gt issue list --json`'s count as complete | It truncates at a page (30 by default); the only notice goes to stderr. Pass an explicit `--limit` and be suspicious of a count landing exactly on a page size |
-| Used an issue's `updated_at` field for cache invalidation | The cache is keyed on content by design; hash title+body+labels+comments into a digest instead |
+| Used an issue's `updated_at` field for cache invalidation | `waves.mjs invalidate` compares digests, not timestamps; hash title+body+labels+comments into a digest |
 | Took `comments` from `gt issue view --json` as the comment list | It is a count; fetch the comments with `gt issue comment list <n> --json body` |
 | Piped JSON to `waves.mjs` with `echo '...' \| node ...` | Breaks on the first apostrophe in the content; write the payload to a file and redirect it in with `<` |
 | Concatenated `cached` onto `result.judgements` before computing waves | `result.judgements` already includes the cached ones; concatenating duplicates them, and a duplicate conflicts with itself, faking a dependency |

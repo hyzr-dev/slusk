@@ -79,10 +79,10 @@ Run `gt issue view <n> --comments`.
 
 Used by `/wayfinder`. The **map** is a single issue with **child** issues as tickets.
 
-Gitea has no native sub-issue or issue-dependency API equivalent to GitHub's, so both
-relationships are represented in the issue bodies. (`gt issue create` and `gt issue edit`
-do expose `--blocked-by` / `--blocking` for Gitea's native dependencies, but the body
-line below remains the convention `/wayfinder` reads.)
+Gitea has no native sub-issue API equivalent to GitHub's, so both relationships are
+represented in the issue bodies. Gitea does have issue dependencies, and `gt issue create`
+/ `gt issue edit` set them with `--blocked-by` / `--blocking`, but `/wayfinder` reads only
+the body line below — a dependency set natively is invisible to it.
 
 - **Map**: an issue labelled `wayfinder:map` holding the Notes / Decisions-so-far / Fog
   body, plus a task list of its children.
