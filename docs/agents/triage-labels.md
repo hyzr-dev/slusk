@@ -29,7 +29,7 @@ triage still behaves.
 ## Existing labels in this repo
 
 All five roles above exist in Gitea (created 2026-08-02). Apply them with
-`tea issues edit <n> --add-labels "..."`; don't create them again.
+`gt issue edit <n> --add-label "..."`; don't create them again.
 
 `bug`, `enhancement`, `tech-debt`, `1.0` and `Public` also exist and are *categories*,
 not triage states — they are orthogonal to the table above and must not be consumed as

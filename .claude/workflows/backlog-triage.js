@@ -4,7 +4,7 @@ export const meta = {
   description: 'Read every open issue, judge it against production stability, verify what still reproduces',
   phases: [
     { title: 'Baseline', detail: 'run the suites once and classify failures' },
-    { title: 'Collect',  detail: 'distil each issue from tea JSON (haiku)' },
+    { title: 'Collect',  detail: 'distil each issue from gt output (haiku)' },
     { title: 'Judge',    detail: 'read the code each issue points at (sonnet)' },
     { title: 'Browser',  detail: 'serial browser reproduction of visual claims' },
   ],
@@ -74,7 +74,7 @@ const COLLECTED = {
     summary: { type: 'string' },
     paths: { type: 'array', items: { type: 'string' } },
     // Every label verbatim, unsorted into axes. The collector is haiku reading
-    // raw tea JSON and must not interpret: splitting triage roles from
+    // raw gt output and must not interpret: splitting triage roles from
     // categories is the judge's job, and a collector that "helpfully" dropped a
     // label it did not recognise would make an unknown label invisible rather
     // than reportable.
@@ -208,20 +208,22 @@ if (!baseline.triageGreen) {
 log(`baseline green (known noise seen: ${baseline.knownSeen?.join(', ') || 'none'})`)
 
 // Collect then judge, pipelined: issue B can be in Judge while issue C is still
-// in Collect. Haiku never lets an expensive model see raw tea JSON; sonnet gets
+// in Collect. Haiku never lets an expensive model see raw gt output; sonnet gets
 // the distillate and reads the code itself.
 const judged = await pipeline(
   issues,
   n => agent(
-    `Use the issue-tracker-cli skill for the tea invocation, then read Gitea issue #${n}
-     with --comments -- without that flag the comments never come back at all.
+    `Use the issue-tracker-cli skill for the gt invocation, then read Gitea issue #${n}
+     with \`gt issue view ${n} --comments\` -- the --json form carries only a comment
+     count, never the comments themselves, so read the text form. Get the labels
+     from \`gt issue view ${n} --json labels\` (objects; the label is each .name).
 
      Extract: a short factual summary of what the issue claims, every repo
      path the issue text or its comments name, and every label the issue
      carries. Do not judge severity and do not read the code -- that is the next
      stage's job.
 
-     Report labels exactly as the tea JSON spells them, all of them, in the
+     Report labels exactly as gt spells them, all of them, in the
      order they appear. Do not translate, normalise, deduplicate or drop one you
      do not recognise: an unfamiliar label is something the next stage and the
      report need to see, and a collector that quietly filters it makes it
@@ -288,7 +290,7 @@ const judged = await pipeline(
      labelReason says why, in one or two sentences, and must name what in the
      code or the thread decided it.
 
-     You are NOT applying any label. Do not run \`tea issues edit\`, do not
+     You are NOT applying any label. Do not run \`gt issue edit\`, do not
      write to the tracker in any form. The suggestion reaches a report the
      maintainer reads and acts on, or does not.
 
