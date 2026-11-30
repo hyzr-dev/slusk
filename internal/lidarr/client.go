@@ -97,6 +97,12 @@ func New(baseURL, apiKey string, opts ...Option) *Client {
 	return c
 }
 
+// wantedMissingPageSize is how many records each wanted/missing request asks
+// for. Lidarr's cost per request is roughly fixed (measured 0.66–0.95 s for 16
+// to 116 rows), so at 100 per page a large wanted list exceeds tick_timeout
+// (issue #518).
+const wantedMissingPageSize = 1000
+
 // wantedMissingPage is one page of Lidarr's wanted/missing response.
 type wantedMissingPage struct {
 	Page         int `json:"page"`
@@ -116,7 +122,7 @@ type wantedMissingPage struct {
 // fetchWantedMissingPage fetches a single page of wanted/missing records.
 func (c *Client) fetchWantedMissingPage(ctx context.Context, page int) (wantedMissingPage, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet,
-		fmt.Sprintf("%s/api/v1/wanted/missing?page=%d&pageSize=100", c.baseURL, page), nil)
+		fmt.Sprintf("%s/api/v1/wanted/missing?page=%d&pageSize=%d", c.baseURL, page, wantedMissingPageSize), nil)
 	if err != nil {
 		return wantedMissingPage{}, err
 	}
@@ -137,7 +143,9 @@ func (c *Client) fetchWantedMissingPage(ctx context.Context, page int) (wantedMi
 }
 
 // WantedMissing fetches every wanted/missing album record, paging through
-// Lidarr's results until all totalRecords have been collected.
+// Lidarr's results until all totalRecords have been collected. It asks for
+// wantedMissingPageSize records per page and stops on an empty page, so it
+// stays correct if Lidarr returns fewer rows per page than requested.
 func (c *Client) WantedMissing(ctx context.Context) ([]core.WantedRelease, error) {
 	var out []core.WantedRelease
 	for page := 1; ; page++ {
