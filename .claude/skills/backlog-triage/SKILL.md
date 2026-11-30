@@ -72,12 +72,14 @@ a written rubric to be wrong against is not.
 
 Workflow scripts have no filesystem access, so read these yourself first.
 
-**Fetch every open issue — watch for silent truncation.** `tea issues --output json`
-truncates to a page (30 items by default) without saying so anywhere in its output. Pass an
-explicit high limit:
+**Fetch every open issue — watch for truncation.** `gt issue list` returns one page (30
+items by default). When it truncates it prints `more results available; use --page 2` to
+stderr and exits 0, so anything reading only stdout or the JSON sees a complete-looking
+list. Pass an explicit high limit and ask for the fields you need (`--json` requires an
+explicit field list):
 
 ```bash
-tea issues --state open --limit 200 --output json
+gt issue list --state open --limit 200 --json number,title,labels,body,updated_at
 ```
 
 If the returned count is exactly a round page size (30, 50, ...), treat that as suspicious —
@@ -86,26 +88,28 @@ truncation — and re-run with a higher `--limit` before trusting the count. A c
 whole premise is "every open issue" that silently covers page one only is worse than useless:
 it looks complete.
 
-**There is no last-changed timestamp anywhere in `tea`'s output.** The issue list gives
-author, index, labels, milestone, owner, repo, state, title; a single issue adds `created`
-and `closedAt`. Nothing says when an issue last changed, so cache invalidation cannot compare
-"did the issue move" by timestamp — there is nothing to compare. Use a content digest
-instead. For every open issue, fetch its full content and hash it:
+**Cache invalidation uses a content digest, not a timestamp.** The digest exists because
+`tea`, the CLI this was written against, exposed no last-changed timestamp. `gt` does expose
+`updated_at`; whether to switch to it has not been decided, so keep the digest until it is.
+For every open issue, fetch its full content and hash it. In `gt`'s JSON the `comments` field
+of `gt issue view` is only a count, so the comments come from a second call:
 
 ```bash
-tea issues <n> --comments --output json > /tmp/issue-<n>.json
+gt issue view <n> --json title,body,labels > /tmp/issue-<n>.json
+gt issue comment list <n> --limit 200 --json body > /tmp/issue-<n>-comments.json
 node -e '
 const fs = require("fs")
 const crypto = require("crypto")
 const issue = JSON.parse(fs.readFileSync(process.argv[1], "utf8"))
+const comments = JSON.parse(fs.readFileSync(process.argv[2], "utf8"))
 const content = JSON.stringify({
   title: issue.title,
   body: issue.body,
-  labels: issue.labels,
-  comments: issue.comments,
+  labels: issue.labels.map(l => l.name),
+  comments: comments.map(c => c.body),
 })
 console.log(crypto.createHash("sha256").update(content).digest("hex"))
-' /tmp/issue-<n>.json
+' /tmp/issue-<n>.json /tmp/issue-<n>-comments.json
 ```
 
 The digest must cover **title, body, labels and comments** — a comment can add a `touches`
@@ -116,7 +120,7 @@ hits. `node` is already a dependency of this repo's toolchain, which is why this
 the portable choice over `shasum`/`sha256sum` — those differ across platforms and this must
 not.
 
-This costs one cheap `tea` call and one cheap `node` invocation per issue — shell calls, not
+This costs two cheap `gt` calls and one cheap `node` invocation per issue — shell calls, not
 agents — and that is deliberate: hashing 42 issues is far cheaper than judging them, which is
 the entire reason a cache exists. Build `openIssues` as `[{ "number": n, "digest": "<hex>" },
 ...]`. The digest is what `invalidate` now compares in place of a timestamp; its stdin shape
@@ -256,7 +260,7 @@ already computed belongs in the return value, not in something meant for a human
 run.
 
 **Before caching a judgement, stitch on the issue's content digest.** The workflow's
-judgement schema has no digest field of its own — it never sees the raw tea issue JSON, only
+judgement schema has no digest field of its own — it never sees the raw gt issue output, only
 the collector's distillate — but `waves.mjs invalidate` compares `cached.digest` against each
 open issue's freshly computed digest to detect a changed issue. Whichever judgement objects
 you write into `docs/triage/state.json` (step 4) must carry the digest you computed for that
@@ -448,10 +452,10 @@ anywhere in the report without stating one too.
     translation:
 
     ```bash
-    tea issues edit <n> --add-labels "<suggested>" --remove-labels "<current>"
+    gt issue edit <n> --add-label "<suggested>" --remove-label "<current>"
     ```
 
-    Omit `--remove-labels` when the issue carries no triage label today. **Never run these.**
+    Omit `--remove-label` when the issue carries no triage label today. **Never run these.**
     Printing them is the whole job — this capability makes no Gitea writes, and a label
     applied by the thing that ranks the backlog is the same conflict of interest as a merge
     performed by it. Issues where the suggestion matches the current label are correctly
@@ -561,8 +565,9 @@ and heredocs, which fish does not support at all.
 
 | Mistake | Fix |
 |---|---|
-| Trusted `tea issues --output json`'s count as complete | It truncates at a page (30 by default) with no warning; pass an explicit `--limit` and be suspicious of a count landing exactly on a page size |
-| Used an issue's `updated` field for cache invalidation | It doesn't exist in `tea`'s output; hash title+body+labels+comments into a digest instead |
+| Trusted `gt issue list --json`'s count as complete | It truncates at a page (30 by default); the only notice goes to stderr. Pass an explicit `--limit` and be suspicious of a count landing exactly on a page size |
+| Used an issue's `updated_at` field for cache invalidation | `waves.mjs invalidate` compares digests, not timestamps; hash title+body+labels+comments into a digest |
+| Took `comments` from `gt issue view --json` as the comment list | It is a count; fetch the comments with `gt issue comment list <n> --json body` |
 | Piped JSON to `waves.mjs` with `echo '...' \| node ...` | Breaks on the first apostrophe in the content; write the payload to a file and redirect it in with `<` |
 | Concatenated `cached` onto `result.judgements` before computing waves | `result.judgements` already includes the cached ones; concatenating duplicates them, and a duplicate conflicts with itself, faking a dependency |
 | Wrote `state.json`'s template values as quoted strings | Only `computedAt` and the map keys are strings; judgements, numbers and arrays are not — a literal string copy breaks every future cache hit |
@@ -582,7 +587,7 @@ and heredocs, which fish does not support at all.
 | Forced a judgement stale by hand because it rested on an issue that had since closed | That axis is mechanical now (#298) — if it didn't fire, the evidence never wrote the number as `#N`; fix the judgement's evidence, not the cache |
 | Merged `unassessable`, `unschedulable` and `unassessed` into one bucket | Three different failure modes with three different repairs; keep them apart in the report and in `state.json` |
 | Folded `deferred` into the other excluded buckets, or reported it as a fourth fault | It is a maintainer decision with no repair, not a defect — its own section, and say so in it |
-| Ran a `tea issues edit` command the Label suggestions section printed | Printing it is the job; applying it is a Gitea write this capability never makes |
+| Ran a `gt issue edit` command the Label suggestions section printed | Printing it is the job; applying it is a Gitea write this capability never makes |
 | Re-judged a `deferred` issue to "unblock" it, or argued the label was wrong in that section | The repair is a label change in Gitea, which is the maintainer's; a disagreement belongs in Label suggestions |
 | Put `suggestedLabel` in the judgement table's label column | That column reports the tracker's current `triageLabel`; the suggestion has its own section so the two can be told apart |
 | Let the judge pick `kind` freely on an issue that carries a category label | `bug`/`enhancement`/`tech-debt` decide it (`enhancement` → `feature`); free derivation is the no-label fallback only, and a wrong `kind` mis-gates browser verification |

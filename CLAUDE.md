@@ -164,23 +164,23 @@ on startup.
 
 ## Issue tracker is Gitea, not GitHub
 
-`origin` is `ssh://git@gitea.shcizo.se:2223/shcizo/slusk.git`. Use `tea`, not `gh`.
+`origin` is `ssh://git@gitea.shcizo.se:2223/shcizo/slusk.git`. Use `gt`, not `gh` (`gt` replaced `tea` on 2026-11-30).
 
 ```bash
-tea issues <n> --comments --output json
-tea pulls create --head <branch> --base main --title "..." --description "$(cat body.md)"
+gt issue view <n> --comments
+gt pr create --head <branch> --base main --title "..." --body-file body.md
 ```
 
 **Read `docs/agents/issue-tracker.md` before any tracker operation.** It carries the full
-command vocabulary and three traps that have each cost a round — the `--head` flag being
-ignored, `Closes #N` in backticks not closing anything, and `tea pulls merge` returning a
-body-less 405 when `main` has moved.
+command vocabulary and the traps that have each cost a round — the PR head defaulting to
+whatever branch is checked out, `Closes #N` in backticks not closing anything, a merge
+failing when `main` has moved, and `gt issue list` stopping at 30 rows.
 
 ## Agent skills
 
 ### Issue tracker
 
-Gitea on `gitea.shcizo.se`, driven through the `tea` CLI — never `gh`. See
+Gitea on `gitea.shcizo.se`, driven through the `gt` CLI — never `gh`. See
 `docs/agents/issue-tracker.md`.
 
 ### Triage labels
@@ -210,13 +210,13 @@ Single-context: `CONTEXT.md` + `docs/adr/` at the repo root, both created lazily
 
   This is not hypothetical: a session implementing #408 had the branch checked
   out from under it by a concurrent session, between its last commit and
-  `tea pulls create`. `--head` was passed explicitly and held, so the PR was
-  correct — but `docs/agents/issue-tracker.md` documents that `--head` is
-  ignored often enough to warrant a warning, and on the other outcome the PR
+  `tea pulls create` (the CLI used then; `gt pr create` now). `--head` was passed
+  explicitly and held, so the PR was correct — but `docs/agents/issue-tracker.md`
+  documents that the head silently defaults to the checked-out branch, and on the other outcome the PR
   would have carried a stranger's branch under the wrong title. Into a repo
   where merging deploys.
 - **Print `git branch --show-current` before any command that reads the current
-  branch implicitly** — `tea pulls create`, `git push`, `git commit`. A worktree
+  branch implicitly** — `gt pr create`, `git push`, `git commit`. A worktree
   makes the collision unlikely, not impossible; a skill or agent that checks out
   is still free to move it under you. This check costs nothing and is what caught
   the #408 near-miss.
