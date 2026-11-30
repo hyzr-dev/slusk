@@ -376,8 +376,8 @@ func (s *peerSession) TrySend(frame []byte) bool {
 	// Serialize close, budget reservation, and the nonblocking channel send.
 	// This prevents a frame from being queued after Close has drained the
 	// channel, and lets every refusal leave byte accounting unchanged. Copy
-	// only after these cheap checks so repeated backpressured browse requests
-	// do not repeatedly allocate another maximum-sized response.
+	// only after these cheap checks so repeated backpressured large responses
+	// do not repeatedly allocate another maximum-sized frame.
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 	if s.writeClosed || s.queuedWriteBytes.Load() > s.maxQueuedBytes-frameSize || len(s.writes) == cap(s.writes) {

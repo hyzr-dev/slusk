@@ -300,6 +300,10 @@ func TestSessionWriteBudgetAdmitsAMaximumBrowseFrame(t *testing.T) {
 	if ordinary.TrySend(make([]byte, peer.MaxOrdinaryFrameSize+5)) {
 		t.Fatal("TrySend accepted a frame one byte over the ordinary maximum, so its budget grew with browse")
 	}
+	ordinaryLargest := make([]byte, peer.MaxOrdinaryFrameSize+4)
+	if !ordinary.TrySend(ordinaryLargest) {
+		t.Fatalf("a maximum-sized ordinary frame (%d bytes) was refused by the TrySend budget", len(ordinaryLargest))
+	}
 }
 
 // Repeated browse requests from one peer queue the snapshot frame once, as
