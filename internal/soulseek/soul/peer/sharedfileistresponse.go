@@ -17,16 +17,31 @@ const CodeSharedFileListResponse Code = 5
 // will carry, excluding the 4-byte size prefix. It bounds traffic in *both*
 // directions, and the two directions carry different risk:
 //
-//   - Outbound, the session layer derives its write budget from this, so a
-//     serializer here that bounds itself by the same constant cannot build a
-//     frame the sender will then refuse.
+//   - Outbound, the browse response no longer uses this constant: it has
+//     its own MaxSharedFileListFrameSize (#519). Every other outgoing
+//     ordinary peer message is still bounded by it, through the session
+//     layer's TrySend write budget.
 //   - Inbound, it is the read limit for every ordinary peer frame and the
 //     per-session queue budget. Raising it therefore also raises how many
 //     bytes an unauthenticated remote peer can make this process buffer, on
 //     every peer message type at once - not just browse.
 //
-// Weigh the second bullet before raising it to publish a larger share.
+// Weigh the second bullet before raising it. A larger share needs
+// MaxSharedFileListFrameSize, not this.
 const MaxOrdinaryFrameSize = 16 << 20
+
+// MaxSharedFileListFrameSize bounds only our own outgoing browse frame
+// (SharedFileListResponse), excluding the 4-byte size prefix. It reads
+// nothing and raises no inbound limit. The session layer's TrySendShared
+// derives its write limit from this constant, so a browse frame it would
+// refuse for its size can never be built and the two cannot drift (#409,
+// #499).
+//
+// 64 MiB because of what receivers accept for code 5: Nicotine+ takes up to
+// 448 MiB and closes the connection above that, Soulseek.NET has no explicit
+// cap, and SoulseekQt is unknown. 4x the old limit covers real libraries near
+// the file count limit while keeping a receiver's memory modest (issue #519).
+const MaxSharedFileListFrameSize = 64 << 20
 
 const (
 	// maxSharedFileListSerializedSize bounds only what we encode ourselves. It
@@ -119,9 +134,9 @@ func (s *SharedFileListResponse) Serialize(message *SharedFileListResponse) ([]b
 
 	buf := new(bytes.Buffer)
 	// Bounded by the shared constant directly rather than a local alias: this
-	// value has to equal the session layer's write budget, and a second name
-	// for it is a second thing to edit (issue #409).
-	frameWriter := newSharedFileListLimitWriter(buf, MaxOrdinaryFrameSize, "frame")
+	// value has to equal the session layer's TrySendShared limit, and a second
+	// name for it is a second thing to edit (issues #409, #519).
+	frameWriter := newSharedFileListLimitWriter(buf, MaxSharedFileListFrameSize, "frame")
 	if err := internal.WriteUint32(frameWriter, uint32(CodeSharedFileListResponse)); err != nil {
 		return nil, err
 	}

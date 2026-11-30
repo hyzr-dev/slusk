@@ -221,7 +221,8 @@ func TestSharingHooksBrowseFolderAndDownloadCoexistence(t *testing.T) {
 		t.Fatalf("browse hook: %v", err)
 	}
 	select {
-	case responseWire := <-session.writes:
+	case queued := <-session.writes:
+		responseWire := queued.wire
 		var response peer.SharedFileListResponse
 		if err := response.Deserialize(bytes.NewReader(responseWire)); err != nil || len(response.Directories) != 2 {
 			t.Fatalf("browse response directories=%d err=%v", len(response.Directories), err)
@@ -239,7 +240,8 @@ func TestSharingHooksBrowseFolderAndDownloadCoexistence(t *testing.T) {
 		t.Fatalf("folder hook: %v", err)
 	}
 	select {
-	case responseWire := <-session.writes:
+	case queued := <-session.writes:
+		responseWire := queued.wire
 		var response peer.FolderContentsResponse
 		if err := response.Deserialize(bytes.NewReader(responseWire)); err != nil || response.Token != 7 || len(response.Folders) != 1 {
 			t.Fatalf("folder response=%+v err=%v", response, err)
@@ -261,13 +263,15 @@ func TestSharingHooksBrowseFolderAndDownloadCoexistence(t *testing.T) {
 }
 
 // TestSessionWriteBudgetAdmitsAMaximumBrowseFrame covers the arithmetic
-// between the two halves of issue #409's seam, which is the part that does not
-// follow from sharing a constant. The browse serializer bounds the frame it
-// builds at peer.MaxOrdinaryFrameSize; Pack then prepends a 4-byte size prefix
-// that the serializer's own limit never saw. So the largest frame browse can
-// hand to TrySend is MaxOrdinaryFrameSize+4, and the write budget has to admit
-// exactly that and no more - one byte either way and the largest publishable
-// share is either rejected here or accepted past the bound.
+// between the two halves of the seam from issues #409 and #519, which is the
+// part that does not follow from sharing a constant. The browse serializer
+// bounds the frame it builds at peer.MaxSharedFileListFrameSize; Pack then
+// prepends a 4-byte size prefix that the serializer's own limit never saw. So
+// the largest frame browse can hand to TrySendShared is
+// MaxSharedFileListFrameSize+4, and its limit has to admit exactly that and no
+// more - one byte either way and the largest publishable share is either
+// rejected here or accepted past the bound. TrySend, which carries every
+// other ordinary message, keeps its MaxOrdinaryFrameSize+4 budget.
 //
 // That the two packages agree on the value itself is structural: the
 // serializer uses the exported constant directly, with no local alias to
@@ -275,23 +279,39 @@ func TestSharingHooksBrowseFolderAndDownloadCoexistence(t *testing.T) {
 func TestSessionWriteBudgetAdmitsAMaximumBrowseFrame(t *testing.T) {
 	c := New(Config{Username: "me"}, testLogger())
 	startSessionLifecycle(t, c)
-	local, remote := net.Pipe()
-	defer remote.Close()
-	s := c.newSession(local, sessionKey{username: "browser", connType: peer.ConnectionType}, sessionInitiatorRemote, sessionRoleOrdinary, 0, nil)
-	defer s.Close(errors.New("test complete"))
-
-	largest := make([]byte, peer.MaxOrdinaryFrameSize+4)
-	if !s.TrySend(largest) {
-		t.Fatalf("a maximum-sized browse frame (%d bytes) was refused by the session write budget", len(largest))
+	newBrowseSession := func() *peerSession {
+		local, remote := net.Pipe()
+		t.Cleanup(func() { _ = remote.Close() })
+		s := c.newSession(local, sessionKey{username: "browser", connType: peer.ConnectionType}, sessionInitiatorRemote, sessionRoleOrdinary, 0, nil)
+		t.Cleanup(func() { s.Close(errors.New("test complete")) })
+		return s
 	}
-	if s.TrySend(make([]byte, peer.MaxOrdinaryFrameSize+5)) {
-		t.Fatal("a frame one byte over the maximum was accepted, so the budget is not the bound it claims")
+
+	s := newBrowseSession()
+	if s.TrySendShared(make([]byte, peer.MaxSharedFileListFrameSize+5)) {
+		t.Fatal("a browse frame one byte over the maximum was accepted, so the limit is not the bound it claims")
+	}
+	largest := make([]byte, peer.MaxSharedFileListFrameSize+4)
+	if !s.TrySendShared(largest) {
+		t.Fatalf("a maximum-sized browse frame (%d bytes) was refused by TrySendShared", len(largest))
+	}
+
+	ordinary := newBrowseSession()
+	if ordinary.TrySend(make([]byte, peer.MaxOrdinaryFrameSize+5)) {
+		t.Fatal("TrySend accepted a frame one byte over the ordinary maximum, so its budget grew with browse")
+	}
+	ordinaryLargest := make([]byte, peer.MaxOrdinaryFrameSize+4)
+	if !ordinary.TrySend(ordinaryLargest) {
+		t.Fatalf("a maximum-sized ordinary frame (%d bytes) was refused by the TrySend budget", len(ordinaryLargest))
 	}
 }
 
+// Repeated browse requests from one peer queue the snapshot frame once, as
+// the snapshot itself rather than a copy, and leave the TrySend byte budget
+// untouched - even for a frame larger than that budget (#519).
 func TestRepeatedHugeBrowseResponsesRespectSessionByteBudget(t *testing.T) {
 	c := New(Config{Username: "me"}, testLogger())
-	largeFrame := make([]byte, int(maxOrdinaryPeerQueuedBytes/2)+1)
+	largeFrame := make([]byte, peer.MaxOrdinaryFrameSize+1)
 	c.shares.Store(&shareSnapshot{files: map[string]*indexedFile{}, byDirectory: map[string]peer.Directory{}, sharedFrame: largeFrame})
 	startSessionLifecycle(t, c)
 	local, remote := net.Pipe()
@@ -313,11 +333,15 @@ func TestRepeatedHugeBrowseResponsesRespectSessionByteBudget(t *testing.T) {
 	if got, want := len(session.writes), 1; got != want {
 		t.Fatalf("queued browse responses = %d, want %d", got, want)
 	}
-	if got, want := session.queuedWriteBytes.Load(), int64(len(largeFrame)); got != want {
-		t.Fatalf("queued browse bytes = %d, want %d", got, want)
+	if got := session.queuedWriteBytes.Load(); got != 0 {
+		t.Fatalf("queued browse bytes = %d, want 0 for an uncopied shared frame", got)
 	}
-	if got := session.queuedWriteBytes.Load(); got > maxOrdinaryPeerQueuedBytes {
-		t.Fatalf("queued browse bytes = %d, exceeds %d-byte budget", got, maxOrdinaryPeerQueuedBytes)
+	queued := <-session.writes
+	if !queued.shared {
+		t.Fatal("browse response was queued as an ordinary copied frame, want shared")
+	}
+	if &queued.wire[0] != &largeFrame[0] {
+		t.Fatal("browse response was copied, want the snapshot frame itself")
 	}
 }
 
@@ -337,7 +361,8 @@ func TestShareSearchSchedulingCentralDistributedAndBackpressure(t *testing.T) {
 	assertResponse := func(session *peerSession, token soul.Token) {
 		t.Helper()
 		select {
-		case wire := <-session.writes:
+		case queued := <-session.writes:
+			wire := queued.wire
 			var response peer.FileSearchResponse
 			if err := response.Deserialize(bytes.NewReader(wire)); err != nil || response.Token != token || len(response.Results) != 1 {
 				t.Fatalf("search response token=%d results=%d err=%v", response.Token, len(response.Results), err)
@@ -474,7 +499,8 @@ func TestShareSearchDeliveryFailureCanRetry(t *testing.T) {
 	defer retryRemote.Close()
 	c.respondToSearch("requester", 77, "track")
 	select {
-	case wire := <-retry.writes:
+	case queued := <-retry.writes:
+		wire := queued.wire
 		var response peer.FileSearchResponse
 		if err := response.Deserialize(bytes.NewReader(wire)); err != nil {
 			t.Fatalf("deserialize retry response: %v", err)

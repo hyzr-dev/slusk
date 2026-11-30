@@ -23,23 +23,37 @@ const (
 	maxPeerInitFrameSize              uint32 = 4 << 10
 	maxPeerUsernameSize                      = int(peer.MaxPeerInitUsernameSize)
 	maxDistributedFrameSize           uint32 = 16 << 10
-	// Derived, not repeated: the browse serializer bounds its own frame by the
-	// same constant, so a browse response can never be built that TrySend
-	// would then refuse. Because browse is by far the largest thing we send,
-	// this is in practice the ceiling on how much a user can share (#409).
+	// Browse no longer goes through this limit: the browse response is sent
+	// with TrySendShared, bounded by maxSharedFileListWriteSize (#519). This
+	// remains the inbound read limit and the limit for every frame sent with
+	// TrySend.
 	//
-	// The guarantee covers browse only. FolderContentsResponse serializes
-	// with no frame bound at all (#501), so a single enormous folder can
-	// still produce a response this budget rejects, which the sharing hooks
-	// log as peer backpressure (#499). It also bounds reads, not just
-	// writes - see the constant's own doc comment before raising it.
+	// FolderContentsResponse serializes with no frame bound at all (#501), so
+	// a single enormous folder can still produce a response this budget
+	// rejects, which the sharing hooks log as peer backpressure (#499). It
+	// also bounds reads, not just writes - see the constant's own doc comment
+	// before raising it.
 	maxOrdinaryPeerFrameSize uint32 = peer.MaxOrdinaryFrameSize
 	// An ordinary P session may queue one maximum-sized frame or many small
 	// control/search/download frames up to the same aggregate bound. Keeping
-	// this independent of the channel depth prevents repeated browse requests
-	// from retaining hundreds of MiB of serialized responses.
+	// this independent of the channel depth prevents repeated large responses
+	// from retaining hundreds of MiB of serialized frames. Browse frames sent
+	// with TrySendShared are not counted here; they are not copies.
 	maxOrdinaryPeerQueuedBytes int64 = int64(maxOrdinaryPeerFrameSize) + 4
+	// maxSharedFileListWriteSize is the TrySendShared limit, including the
+	// 4-byte size prefix. It must stay derived from the browse serializer's
+	// own constant, so a browse frame can never be built that TrySendShared
+	// would then refuse for its size (#409, #499, #519).
+	maxSharedFileListWriteSize int64 = int64(peer.MaxSharedFileListFrameSize) + 4
 )
+
+// queuedWrite is one frame waiting for writeLoop. shared marks a frame
+// queued by TrySendShared, which is not a copy and is not counted in
+// queuedWriteBytes.
+type queuedWrite struct {
+	wire   []byte
+	shared bool
+}
 
 type sessionInitiator uint8
 
@@ -284,9 +298,10 @@ type peerSession struct {
 
 	ctx              context.Context
 	cancel           context.CancelFunc
-	writes           chan []byte
+	writes           chan queuedWrite
 	writeMu          sync.Mutex
 	writeClosed      bool
+	sharedQueued     bool // true while a shared frame is queued or being written; guarded by writeMu
 	queuedWriteBytes atomic.Int64
 	// wrote records whether we have ever queued a frame to this peer. It lets the
 	// search hook tell a one-way responder (delivered a FileSearchResponse, we
@@ -317,7 +332,7 @@ func (c *Client) newSession(conn net.Conn, key sessionKey, initiator sessionInit
 	return &peerSession{
 		key: key, initiator: initiator, role: role, generation: generation,
 		conn: conn, registry: c.sessions, hooks: c.sessionHooks, lease: lease, client: c,
-		ctx: ctx, cancel: cancel, writes: make(chan []byte, c.cfg.sessionWriteQueue),
+		ctx: ctx, cancel: cancel, writes: make(chan queuedWrite, c.cfg.sessionWriteQueue),
 		maxWriteFrame: maxFrameSize, maxQueuedBytes: maxQueuedBytes, absoluteDeadline: absoluteDeadline,
 		done: make(chan struct{}),
 	}
@@ -361,8 +376,8 @@ func (s *peerSession) TrySend(frame []byte) bool {
 	// Serialize close, budget reservation, and the nonblocking channel send.
 	// This prevents a frame from being queued after Close has drained the
 	// channel, and lets every refusal leave byte accounting unchanged. Copy
-	// only after these cheap checks so repeated backpressured browse requests
-	// do not repeatedly allocate another maximum-sized response.
+	// only after these cheap checks so repeated backpressured large responses
+	// do not repeatedly allocate another maximum-sized frame.
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 	if s.writeClosed || s.queuedWriteBytes.Load() > s.maxQueuedBytes-frameSize || len(s.writes) == cap(s.writes) {
@@ -371,13 +386,36 @@ func (s *peerSession) TrySend(frame []byte) bool {
 	copyOfFrame := append([]byte(nil), frame...)
 	s.queuedWriteBytes.Add(frameSize)
 	select {
-	case s.writes <- copyOfFrame:
+	case s.writes <- queuedWrite{wire: copyOfFrame}:
 		// Engaging with the peer: this session is now worth the full idle
 		// retention (a download/upload/browse exchange), not a one-way responder.
 		s.wrote.Store(true)
 		return true
 	default:
 		s.queuedWriteBytes.Add(-frameSize)
+		return false
+	}
+}
+
+// TrySendShared queues frame without copying it, so the caller must never
+// mutate frame afterwards. It exists for shareSnapshot.sharedFrame, the one
+// large, immutable frame sent to many peers: copying it per browsing peer
+// would cost one full frame each. It is limited to maxSharedFileListWriteSize
+// rather than the TrySend budget, at most one shared frame is queued or in
+// flight per session, and it does not count toward queuedWriteBytes because
+// it allocates nothing.
+func (s *peerSession) TrySendShared(frame []byte) bool {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	if len(frame) == 0 || int64(len(frame)) > maxSharedFileListWriteSize || s.writeClosed || s.sharedQueued || len(s.writes) == cap(s.writes) {
+		return false
+	}
+	select {
+	case s.writes <- queuedWrite{wire: frame, shared: true}:
+		s.sharedQueued = true
+		s.wrote.Store(true)
+		return true
+	default:
 		return false
 	}
 }
@@ -397,8 +435,12 @@ func (s *peerSession) Close(reason error) {
 		s.cancel()
 		for {
 			select {
-			case frame := <-s.writes:
-				s.queuedWriteBytes.Add(-int64(len(frame)))
+			case queued := <-s.writes:
+				if queued.shared {
+					s.sharedQueued = false
+				} else {
+					s.queuedWriteBytes.Add(-int64(len(queued.wire)))
+				}
 			default:
 				s.writeMu.Unlock()
 				goto drained
@@ -424,9 +466,15 @@ func (s *peerSession) writeLoop() {
 		select {
 		case <-s.ctx.Done():
 			return
-		case frame := <-s.writes:
-			err := writeFull(s.conn, frame, s.client.cfg.peerIdleTimeout)
-			s.queuedWriteBytes.Add(-int64(len(frame)))
+		case queued := <-s.writes:
+			err := writeFull(s.conn, queued.wire, s.client.cfg.peerIdleTimeout)
+			if queued.shared {
+				s.writeMu.Lock()
+				s.sharedQueued = false
+				s.writeMu.Unlock()
+			} else {
+				s.queuedWriteBytes.Add(-int64(len(queued.wire)))
+			}
 			if err != nil {
 				s.Close(fmt.Errorf("write peer session: %w", err))
 				return

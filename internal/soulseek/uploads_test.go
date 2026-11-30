@@ -342,7 +342,8 @@ func TestLegacyDownloadTransferRequestIsQueuedAndAcknowledged(t *testing.T) {
 	}
 
 	select {
-	case responseWire := <-session.writes:
+	case queued := <-session.writes:
+		responseWire := queued.wire
 		var response peer.TransferResponse
 		if err := response.Deserialize(bytes.NewReader(responseWire)); err != nil {
 			t.Fatalf("deserialize response: %v", err)

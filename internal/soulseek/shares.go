@@ -865,7 +865,8 @@ func (h *sharingSessionHooks) frame(session *peerSession, frame sessionFrame) er
 		if err := request.Deserialize(bytes.NewReader(frame.wire)); err != nil {
 			return fmt.Errorf("deserialize shared file list request: %w", err)
 		}
-		if !session.TrySend(h.c.shareSnapshot().sharedFrame) && h.c.logger != nil {
+		// The snapshot frame is immutable, so it is sent uncopied (#519).
+		if !session.TrySendShared(h.c.shareSnapshot().sharedFrame) && h.c.logger != nil {
 			h.c.logger.Debug("dropping shared file list response due to peer backpressure", "username", session.key.username)
 		}
 		return nil
