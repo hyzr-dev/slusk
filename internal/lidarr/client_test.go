@@ -75,6 +75,27 @@ func TestWantedMissingPaginates(t *testing.T) {
 	}
 }
 
+func TestWantedMissingRequestsPagesOf1000(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if ps := r.URL.Query().Get("pageSize"); ps != "1000" {
+			t.Errorf("pageSize = %q, want \"1000\"", ps)
+		}
+		w.Write([]byte(`{"page":1,"pageSize":1000,"totalRecords":1,"records":[
+		  {"id":1,"title":"A1","artist":{"artistName":"Artist"}}
+		]}`))
+	}))
+	defer srv.Close()
+
+	c := New(srv.URL, "k")
+	got, err := c.WantedMissing(context.Background())
+	if err != nil {
+		t.Fatalf("WantedMissing: %v", err)
+	}
+	if len(got) != 1 || got[0].ID != 1 {
+		t.Fatalf("unexpected: %+v", got)
+	}
+}
+
 func TestManualImportCandidatesParsesRejections(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/api/v1/manualimport" {
